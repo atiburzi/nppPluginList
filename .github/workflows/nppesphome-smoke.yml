@@ -1,0 +1,65 @@
+name: NppESPHome portable Windows smoke test
+on:
+  push:
+    branches: [test-nppesphome-1.3.65-windows]
+    paths: [.github/workflows/nppesphome-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
+    env:
+      TEST_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Load the released DLL in portable Notepad++
+        shell: pwsh
+        run: |
+          $Architecture = $env:TEST_ARCH
+          $ErrorActionPreference = 'Stop'
+          if (-not [Environment]::Is64BitProcess) { throw 'Eseguire da PowerShell a 64 bit.' }
+          if (-not $Architecture) { throw 'Specificare -Architecture x86 oppure x64.' }
+          
+          $nppVersion = '8.9.9.1'
+          $tag = 'v1.3.65'
+          $archData = @{
+            x86 = @('npp.8.9.9.1.portable.zip', 'NppESPHome_x32.zip', '8878671752838953c05cbf7842ee4918b6c9e33dbdea2a7bc7c00ab3b2fe0307')
+            x64 = @('npp.8.9.9.1.portable.x64.zip', 'NppESPHome_x64.zip', '94e217e70eae901496c30800ea25b88886a065d5e76c21daa749f8940784c9ae')
+          }
+          $nppAsset, $pluginAsset, $expectedHash = $archData[$Architecture]
+          $root = Join-Path ([System.IO.Path]::GetTempPath()) "NppESPHome-smoke-$Architecture-$([Guid]::NewGuid().ToString('N'))"
+          $null = New-Item -ItemType Directory -Path $root
+          $nppZip = Join-Path $root 'notepadpp.zip'
+          $pluginZip = Join-Path $root 'nppesphome.zip'
+          $nppDir = Join-Path $root 'portable'
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v$nppVersion/$nppAsset" -OutFile $nppZip
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/atiburzi/NppESPHome-Plugin/releases/download/$tag/$pluginAsset" -OutFile $pluginZip
+          if ((Get-FileHash -LiteralPath $pluginZip -Algorithm SHA256).Hash -ne $expectedHash) { throw 'SHA-256 del pacchetto non corrispondente.' }
+          Expand-Archive -LiteralPath $nppZip -DestinationPath $nppDir
+          $exe = Join-Path $nppDir 'notepad++.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Notepad++ non trovato nel pacchetto portable.' }
+          $null = New-Item -ItemType File -Path (Join-Path $nppDir 'doLocalConf.xml') -Force
+          $pluginDir = Join-Path $nppDir 'plugins\NppESPHome'
+          Expand-Archive -LiteralPath $pluginZip -DestinationPath $pluginDir
+          $dll = Join-Path $pluginDir 'NppESPHome.dll'
+          $fv = [Diagnostics.FileVersionInfo]::GetVersionInfo($dll)
+          $version = '{0}.{1}.{2}.{3}' -f $fv.FileMajorPart,$fv.FileMinorPart,$fv.FileBuildPart,$fv.FilePrivatePart
+          if ($version -ne '1.3.65.9') { throw "FileVersion inattesa: $version" }
+          
+          $app = Start-Process -FilePath $exe -WorkingDirectory $nppDir -ArgumentList '-multiInst','-nosession' -PassThru
+          $loaded = $false
+          try { $app.WaitForInputIdle(12000) | Out-Null } catch { Write-Host 'Input-idle signal unavailable; checking loaded modules directly.' }
+          for ($i=0; $i -lt 12; $i++) {
+            if ($app.HasExited) { throw 'Notepad++ si e chiuso prima di caricare il plugin.' }
+            $app.Refresh()
+            if ($app.Modules | Where-Object { $_.FileName -ieq $dll }) { $loaded = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $loaded) { throw "NppESPHome.dll non risulta caricata nel processo $($app.Id). Cartella: $root" }
+          Write-Host "PASS: Notepad++ $nppVersion ($Architecture) ha caricato NppESPHome $version."
+          $app.CloseMainWindow() | Out-Null
+          Write-Host "Cartella temporanea: $root"
